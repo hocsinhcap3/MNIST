@@ -1,0 +1,8 @@
+# Lựa chọn A: Dùng phiên bản chính xác có sẵn
+opencv-python==4.12.0.88
+
+# Lựa chọn B: Dùng phiên bản mới nhất (khuyến nghị)
+opencv-python>=4.9.0
+
+# Lựa chọn C: Không chỉ định phiên bản
+opencv-python

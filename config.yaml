@@ -1,0 +1,11 @@
+paths:
+  train_csv: "data/sign_mnist_train.csv"
+  test_csv: "data/sign_mnist_test.csv"
+  model_h5: "saved_model/sign_mnist_cnn.h5"  
+  mp_task: "hand_landmarker.task"
+
+detection:
+  min_detection_confidence: 0.7
+  prediction_threshold: 0.85
+  smoothing_window: 10
+  stabilization_buffer: 5
