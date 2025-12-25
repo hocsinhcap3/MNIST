@@ -1,0 +1,155 @@
+"""
+NHẬN DIỆN NGÔN NGỮ KÝ HIỆU A-Z - CHỈ LOAD MODEL, KHÔNG TRAIN
+Phiên bản: Chỉ load file .h5 để demo
+"""
+
+import cv2
+import numpy as np
+import os
+import sys
+import time
+from collections import deque
+
+# ==================== KIỂM TRA THƯ VIỆN ====================
+try:
+    import tensorflow as tf
+    from tensorflow import keras
+except ImportError:
+    print("❌ Lỗi import TensorFlow. Chạy: pip install tensorflow")
+    sys.exit(1)
+
+try:
+    import mediapipe as mp
+except ImportError:
+    print("❌ Lỗi import MediaPipe. Chạy: pip install mediapipe")
+    sys.exit(1)
+
+# ==================== CẤU HÌNH ====================
+CONFIG = {
+    'model_input_size': 28,
+    'num_classes': 26,
+    'num_hands': 1,
+    'min_detection_confidence': 0.7,
+    'min_tracking_confidence': 0.7,
+    'hand_padding': 30,
+    'confidence_threshold': 0.6,
+    'smoothing_window': 5,
+    'show_landmarks': True,
+    'show_fps': True
+}
+
+MODEL_SAVE_PATH = "sign_language_model.h5"
+LABELS = [chr(i) for i in range(65, 91)]  # A-Z
+
+# ==================== LOAD MODEL ====================
+def load_model_only():
+    if not os.path.exists(MODEL_SAVE_PATH):
+        print(f"❌ Không tìm thấy file model: {MODEL_SAVE_PATH}")
+        sys.exit(1)
+    model = keras.models.load_model(MODEL_SAVE_PATH)
+    print(f"✅ Load model thành công: {MODEL_SAVE_PATH}")
+    return model
+
+# ==================== TIỀN XỬ LÝ ẢNH ====================
+def preprocess_hand_image(hand_roi):
+    gray = cv2.cvtColor(hand_roi, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5,5), 0)
+    thresh = cv2.adaptiveThreshold(
+        blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV, 11, 2
+    )
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contours:
+        largest = max(contours, key=cv2.contourArea)
+        mask = np.zeros_like(gray)
+        cv2.drawContours(mask, [largest], -1, 255, -1)
+        hand_masked = cv2.bitwise_and(gray, gray, mask=mask)
+    else:
+        hand_masked = gray
+    hand_masked = cv2.equalizeHist(hand_masked)
+    resized = cv2.resize(hand_masked, (28,28), interpolation=cv2.INTER_AREA)
+    if np.mean(resized) > 128:
+        resized = 255 - resized
+    normalized = resized.astype('float32') / 255.0
+    return normalized.reshape(1,28,28,1)
+
+# ==================== NHẬN DIỆN ====================
+class SignLanguageRecognizer:
+    def __init__(self, model):
+        self.model = model
+        self.mp_hands = mp.solutions.hands.Hands(
+            max_num_hands=CONFIG['num_hands'],
+            min_detection_confidence=CONFIG['min_detection_confidence'],
+            min_tracking_confidence=CONFIG['min_tracking_confidence']
+        )
+        self.pred_history = deque(maxlen=CONFIG['smoothing_window'])
+        self.fps_history = deque(maxlen=30)
+        self.frame_count = 0
+        self.start_time = time.time()
+
+    def smooth_prediction(self, label, conf):
+        self.pred_history.append((label, conf))
+        if len(self.pred_history) < 3:
+            return None, 0
+        from collections import Counter
+        labels = [l for l,_ in self.pred_history]
+        confidences = [c for _,c in self.pred_history]
+        most_common, count = Counter(labels).most_common(1)[0]
+        if count > len(labels)*0.5:
+            avg_conf = np.mean([c for l,c in self.pred_history if l==most_common])
+            if avg_conf >= CONFIG['confidence_threshold']:
+                return most_common, avg_conf
+        return None, 0
+
+    def run(self):
+        cap = cv2.VideoCapture(0)
+        if not cap.isOpened():
+            print("❌ Không mở được webcam!")
+            return
+        while True:
+            ret, frame = cap.read()
+            if not ret: break
+            self.frame_count += 1
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            results = self.mp_hands.process(frame_rgb)
+            display_frame = frame.copy()
+            if results.multi_hand_landmarks:
+                for hand_landmarks in results.multi_hand_landmarks:
+                    # Tính bounding box đơn giản
+                    h, w, _ = frame.shape
+                    x = [lm.x for lm in hand_landmarks.landmark]
+                    y = [lm.y for lm in hand_landmarks.landmark]
+                    x1 = max(0,int(min(x)*w)-CONFIG['hand_padding'])
+                    y1 = max(0,int(min(y)*h)-CONFIG['hand_padding'])
+                    x2 = min(w,int(max(x)*w)+CONFIG['hand_padding'])
+                    y2 = min(h,int(max(y)*h)+CONFIG['hand_padding'])
+                    hand_roi = frame[y1:y2, x1:x2]
+                    if hand_roi.size>0:
+                        processed = preprocess_hand_image(hand_roi)
+                        preds = self.model.predict(processed, verbose=0)[0]
+                        idx = np.argmax(preds)
+                        conf = preds[idx]
+                        label = LABELS[idx]
+                        final_label, final_conf = self.smooth_prediction(label, conf)
+                        if final_label:
+                            cv2.rectangle(display_frame,(x1,y1),(x2,y2),(0,255,0),2)
+                            cv2.putText(display_frame,f"{final_label} ({final_conf:.0%})",(x1,y1-10),
+                                        cv2.FONT_HERSHEY_SIMPLEX,0.8,(255,255,255),2)
+            # Hiển thị FPS
+            fps = 1.0/(time.time()-self.start_time)
+            self.start_time = time.time()
+            self.fps_history.append(fps)
+            cv2.putText(display_frame,f"FPS:{np.mean(self.fps_history):.1f}",(10,30),
+                        cv2.FONT_HERSHEY_SIMPLEX,0.7,(255,255,0),2)
+            cv2.imshow("Sign Language Recognition", display_frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key==27 or key==ord('q'):
+                break
+        cap.release()
+        cv2.destroyAllWindows()
+
+# ==================== CHẠY ====================
+if __name__=="__main__":
+    model = load_model_only()
+    recognizer = SignLanguageRecognizer(model)
+    recognizer.run()
